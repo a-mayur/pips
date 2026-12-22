@@ -3,7 +3,7 @@ import Foundation
 /// Public half of the release signing key (SubjectPublicKeyInfo DER, base64). The private half never
 /// leaves the maintainer's machine, so a stolen GitHub token cannot ship an update. Set it once with
 /// tools/new-release-key.sh; macos/Tests fails while it is empty.
-let releaseKey = ""
+let releaseKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXJl6u/vhO5EHhxsn+9SISU8baJ6YaItP3d1tXQ7Eas2nSbQ4BkaGX93RqisTYetCbvHdARqoHAFyJOL5TI6hHA=="
 
 /// "1.0.10" is newer than "1.0.9"; missing parts count as 0.
 func isNewer(_ a: String, than b: String) -> Bool {
