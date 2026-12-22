@@ -98,16 +98,30 @@ Output: `windows\target\release\pips.exe`.
 | Headphones and earbuds | `IOBluetoothDevice` battery properties | Same as above |
 | Connect / disconnect | IOBluetooth notifications | Device watcher |
 
-**Updates:** Pips checks [GitHub Releases](https://github.com/a-mayur/pips/releases) on launch and once a day. When a newer version exists, it shows what changed and can download, verify (SHA-256) and install it. That check is the only network request Pips makes; turn it off with **Check for updates automatically** in the update window, or check by hand with **Check for updates…** in the right-click menu.
+**Updates:** Pips checks [GitHub Releases](https://github.com/a-mayur/pips/releases) on launch and once a day. When a newer version exists, it shows what changed and can download, verify (release signature and SHA-256) and install it. That check is the only network request Pips makes; turn it off with **Check for updates automatically** in the update window, or check by hand with **Check for updates…** in the right-click menu.
 
 Devices that report no battery level are not shown. Devices on a USB receiver (Logitech Unifying or Bolt) are not Bluetooth and are not supported.
 
 ## Release
 
-Pushing a `v*` tag builds both apps and publishes a GitHub Release with `Pips.dmg`, `Pips.zip`, `pips.exe` and `SHA256SUMS.txt`:
+One-time setup: create the release signing key. It writes the public half into both apps and keeps the private key in `~/.pips/release-key.pem`. Back that file up and never commit it: anyone who has it can ship updates to every Pips user.
 
 ```bash
-git tag v1.0.0 && git push origin v1.0.0
+tools/new-release-key.sh
+```
+
+Commit the two changed files (`windows/src/release.rs`, `macos/Sources/UpdateCheck.swift`). CI tests fail until the key is set.
+
+For each release, push a `v*` tag. GitHub Actions builds both apps and publishes a GitHub Release with `Pips.dmg`, `Pips.zip`, `pips.exe` and `SHA256SUMS.txt`:
+
+```bash
+git tag v1.0.5 && git push origin v1.0.5
+```
+
+When the Actions run has finished, sign the release (needs the [GitHub CLI](https://cli.github.com) and `openssl`). The apps only offer a release after it is signed:
+
+```bash
+tools/sign-release.sh v1.0.5
 ```
 
 ## License

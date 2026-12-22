@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use windows::Data::Json::{JsonArray, JsonObject, JsonValueType};
 use windows::Foundation::Uri;
-use windows::Security::Cryptography::Core::{HashAlgorithmNames, HashAlgorithmProvider};
+use windows::Security::Cryptography::Core::{
+    AsymmetricAlgorithmNames, AsymmetricKeyAlgorithmProvider, CryptographicEngine, CryptographicPublicKeyBlobType,
+    HashAlgorithmNames, HashAlgorithmProvider,
+};
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::Streams::{DataReader, IBuffer};
 use windows::Web::Http::HttpClient;
@@ -21,10 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, PostMessageW, SW_HIDE, S
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, Result, w};
 
 use crate::about::VERSION;
+use crate::release::{RELEASE_KEY, der_to_raw, expected_hash, is_newer};
 
 const RELEASES: &str = "https://api.github.com/repos/a-mayur/pips/releases?per_page=20";
 const ASSET: &str = "pips.exe";
 const SUMS: &str = "SHA256SUMS.txt";
+const SIGNATURE: &str = "SHA256SUMS.txt.sig";
 
 #[derive(Clone, Debug)]
 pub struct Update {
@@ -33,6 +38,7 @@ pub struct Update {
     pub notes: String,
     exe_url: String,
     sums_url: String,
+    signature_url: String,
 }
 
 /// The newest published release above `VERSION`, if any. Blocks on the network: call off the UI thread.
@@ -45,37 +51,26 @@ pub fn check() -> Result<Option<Update>> {
         if r.GetNamedBoolean(&"draft".into())? || r.GetNamedBoolean(&"prerelease".into())? || !is_newer(&version, VERSION) {
             continue;
         }
-        let mut assets = (String::new(), String::new());
+        let (mut exe_url, mut sums_url, mut signature_url) = (String::new(), String::new(), String::new());
         for a in &r.GetNamedArray(&"assets".into())? {
             let a = a.GetObject()?;
             match string(&a, "name")?.as_str() {
-                ASSET => assets.0 = string(&a, "browser_download_url")?,
-                SUMS => assets.1 = string(&a, "browser_download_url")?,
+                ASSET => exe_url = string(&a, "browser_download_url")?,
+                SUMS => sums_url = string(&a, "browser_download_url")?,
+                SIGNATURE => signature_url = string(&a, "browser_download_url")?,
                 _ => {}
             }
         }
-        newer.push((version, string(&r, "body")?, assets));
-    }
-    newer.sort_by(|a, b| if is_newer(&a.0, &b.0) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
-    let Some((version, _, (exe_url, sums_url))) = newer.first().cloned() else { return Ok(None) };
-    if exe_url.is_empty() || sums_url.is_empty() {
-        return Err(windows::core::Error::new(HRESULT(-1), format!("Release {version} has no {ASSET} or {SUMS}")));
-    }
-    let notes = newer.iter().map(|(v, body, _)| format!("What's new in {v}\n{}\n", body.trim())).collect::<Vec<_>>().join("\n");
-    Ok(Some(Update { version, notes, exe_url, sums_url }))
-}
-
-/// "1.0.10" is newer than "1.0.9"; missing parts count as 0.
-fn is_newer(a: &str, b: &str) -> bool {
-    let parts = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    let (x, y) = (parts(a), parts(b));
-    for i in 0..x.len().max(y.len()) {
-        let (p, q) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
-        if p != q {
-            return p > q;
+        // a release whose files are still being built or signed is not ready yet
+        if exe_url.is_empty() || sums_url.is_empty() || signature_url.is_empty() {
+            continue;
         }
+        let body = string(&r, "body")?;
+        newer.push(Update { version, notes: body, exe_url, sums_url, signature_url });
     }
-    false
+    newer.sort_by(|a, b| if is_newer(&a.version, &b.version) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+    let notes = newer.iter().map(|u| format!("What's new in {}\n{}\n", u.version, u.notes.trim())).collect::<Vec<_>>().join("\n");
+    Ok(newer.into_iter().next().map(|latest| Update { notes, ..latest }))
 }
 
 /// Null or missing values read as "".
@@ -90,11 +85,17 @@ fn http() -> Result<HttpClient> {
     Ok(client)
 }
 
-/// Downloads the new pips.exe and checks it against the release's SHA256SUMS.txt.
+/// Downloads the new pips.exe; checks SHA256SUMS.txt is signed with the release key and lists its hash.
 fn download_verified(u: &Update) -> Result<Vec<u8>> {
     let client = http()?;
-    let exe = client.GetBufferAsync(&Uri::CreateUri(&HSTRING::from(&u.exe_url))?)?.join()?;
-    let sums = client.GetStringAsync(&Uri::CreateUri(&HSTRING::from(&u.sums_url))?)?.join()?.to_string();
+    let get = |url: &str| -> Result<IBuffer> { client.GetBufferAsync(&Uri::CreateUri(&HSTRING::from(url))?)?.join() };
+    let sums_buffer = get(&u.sums_url)?;
+    let signature = bytes(&get(&u.signature_url)?)?;
+    if !signed_by_release_key(&sums_buffer, &signature)? {
+        return Err(windows::core::Error::new(HRESULT(-1), "The update is not signed with the Pips release key; nothing was changed."));
+    }
+    let sums = String::from_utf8_lossy(&bytes(&sums_buffer)?).into_owned();
+    let exe = get(&u.exe_url)?;
     let hash = HashAlgorithmProvider::OpenAlgorithm(&HashAlgorithmNames::Sha256()?)?.HashData(&exe)?;
     let actual = CryptographicBuffer::EncodeToHexString(&hash)?.to_string();
     if expected_hash(&sums, ASSET).map(|h| h.eq_ignore_ascii_case(&actual)) != Some(true) {
@@ -103,13 +104,19 @@ fn download_verified(u: &Update) -> Result<Vec<u8>> {
     bytes(&exe)
 }
 
-/// The hash for `name` in `sha256sum` output ("<hash>  <name>" per line).
-fn expected_hash<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
-    sums.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let (hash, file) = (parts.next()?, parts.next()?);
-        (file.trim_start_matches('*') == name).then_some(hash)
-    })
+/// ECDSA P-256 / SHA-256 check of `data` against RELEASE_KEY. `signature` is DER, as written by
+/// `openssl dgst -sha256 -sign`.
+fn signed_by_release_key(data: &IBuffer, signature: &[u8]) -> Result<bool> {
+    if RELEASE_KEY.is_empty() {
+        return Err(windows::core::Error::new(HRESULT(-1), "This build has no release signing key, so it cannot verify updates."));
+    }
+    let Some(raw) = der_to_raw(signature) else { return Ok(false) };
+    let provider = AsymmetricKeyAlgorithmProvider::OpenAlgorithm(&AsymmetricAlgorithmNames::EcdsaP256Sha256()?)?;
+    let key = provider.ImportPublicKeyWithBlobType(
+        &CryptographicBuffer::DecodeFromBase64String(&HSTRING::from(RELEASE_KEY))?,
+        CryptographicPublicKeyBlobType::X509SubjectPublicKeyInfo,
+    )?;
+    CryptographicEngine::VerifySignature(&key, data, &CryptographicBuffer::CreateFromByteArray(&raw)?)
 }
 
 fn bytes(buffer: &IBuffer) -> Result<Vec<u8>> {
@@ -293,24 +300,4 @@ unsafe extern "system" fn on_progress_event(hwnd: HWND, msg: TASKDIALOG_NOTIFICA
         });
     }
     S_OK
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions_compare_numerically() {
-        assert!(is_newer("1.0.10", "1.0.9"));
-        assert!(is_newer("1.1", "1.0.9"));
-        assert!(!is_newer("1.0.1", "1.0.1"));
-        assert!(!is_newer("1.0.0", "1.0.1"));
-    }
-
-    #[test]
-    fn finds_hash_in_sha256sum_output() {
-        let sums = "aaa  Pips.dmg\nbbb  Pips.zip\nccc  pips.exe\n";
-        assert_eq!(expected_hash(sums, "pips.exe"), Some("ccc"));
-        assert_eq!(expected_hash(sums, "missing"), None);
-    }
 }

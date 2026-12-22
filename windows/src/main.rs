@@ -5,6 +5,7 @@ mod app;
 mod battery;
 mod connected;
 mod flyout;
+mod release;
 mod settings;
 mod strip;
 mod updater;

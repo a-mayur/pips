@@ -6,6 +6,7 @@ private let autoKey = "checkForUpdates"
 private let skipKey = "skippedVersion"
 private let assetName = "Pips.zip"
 private let sumsName = "SHA256SUMS.txt"
+private let signatureName = "SHA256SUMS.txt.sig"
 
 /// Checks GitHub Releases for a newer Pips, shows what changed, and replaces the app in place.
 @MainActor
@@ -28,11 +29,12 @@ final class Updater: NSObject {
     }
 
     enum UpdateError: LocalizedError {
-        case server(Int), missingAsset(String), checksum, unzip, notWritable(String)
+        case server(Int), missingAsset(String), unsigned, checksum, unzip, notWritable(String)
         var errorDescription: String? {
             switch self {
             case .server(let code): return "GitHub answered with HTTP \(code)."
-            case .missingAsset(let version): return "Release \(version) has no \(assetName) or \(sumsName)."
+            case .missingAsset(let version): return "Release \(version) has no \(assetName), \(sumsName) or \(signatureName)."
+            case .unsigned: return "The update is not signed with the Pips release key; nothing was changed."
             case .checksum: return "The download does not match its checksum; nothing was changed."
             case .unzip: return "The downloaded app could not be unpacked."
             case .notWritable(let folder): return "Pips cannot replace itself in \(folder). Move Pips to Applications and try again."
@@ -66,7 +68,9 @@ final class Updater: NSObject {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200 else { throw UpdateError.server(status) }
                 let newer = try JSONDecoder().decode([Release].self, from: data)
-                    .filter { !$0.draft && !$0.prerelease && isNewer($0.version, than: current) }
+                    // a release whose files are still being built or signed is not ready yet
+                    .filter { r in !r.draft && !r.prerelease && isNewer(r.version, than: current)
+                        && [assetName, sumsName, signatureName].allSatisfy { n in r.assets.contains { $0.name == n } } }
                     .sorted { isNewer($0.version, than: $1.version) }
                 guard let latest = newer.first else {
                     if manual { show("Pips is up to date", "You have the latest version, \(current).") }
@@ -130,7 +134,8 @@ final class Updater: NSObject {
             return
         }
         guard let zip = release.assets.first(where: { $0.name == assetName }),
-              let sums = release.assets.first(where: { $0.name == sumsName }) else {
+              let sums = release.assets.first(where: { $0.name == sumsName }),
+              let signature = release.assets.first(where: { $0.name == signatureName }) else {
             show("Update failed", UpdateError.missingAsset(release.version).localizedDescription)
             return
         }
@@ -143,8 +148,9 @@ final class Updater: NSObject {
                 let file = folder.appendingPathComponent(assetName)
                 try FileManager.default.moveItem(at: downloaded, to: file)
                 let (sumData, _) = try await URLSession.shared.data(from: sums.browser_download_url)
+                let (signatureData, _) = try await URLSession.shared.data(from: signature.browser_download_url)
                 try Task.checkCancellation()
-                try verify(file, sums: String(decoding: sumData, as: UTF8.self))
+                try verify(file, sums: sumData, signature: signatureData)
                 try replaceAndRelaunch(with: file)
             } catch is CancellationError {
             } catch {
@@ -154,13 +160,16 @@ final class Updater: NSObject {
         }
     }
 
-    private func verify(_ file: URL, sums: String) throws {
-        // sha256sum output: "<hash>  <name>" per line
-        let expected = sums.split(separator: "\n")
-            .map { $0.split(separator: " ", omittingEmptySubsequences: true) }
-            .first(where: { $0.count == 2 && $0[1] == assetName[...] })?[0]
+    /// SHA256SUMS.txt must carry a valid release-key signature (ECDSA P-256, DER, as written by
+    /// `openssl dgst -sha256 -sign`) and list the downloaded file's hash.
+    private func verify(_ file: URL, sums: Data, signature: Data) throws {
+        guard let keyData = Data(base64Encoded: releaseKey),
+              let key = try? P256.Signing.PublicKey(derRepresentation: keyData),
+              let parsed = try? P256.Signing.ECDSASignature(derRepresentation: signature),
+              key.isValidSignature(parsed, for: sums) else { throw UpdateError.unsigned }
         let actual = SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()
-        guard let expected, expected.lowercased() == actual else { throw UpdateError.checksum }
+        guard let expected = expectedHash(String(decoding: sums, as: UTF8.self), assetName),
+              expected.lowercased() == actual else { throw UpdateError.checksum }
     }
 
     /// Unpacks the new app, then a small shell script waits for this process to quit,
@@ -182,11 +191,23 @@ final class Updater: NSObject {
         }
         let swap = Process()
         swap.executableURL = URL(fileURLWithPath: "/bin/sh")
-        // paths go in as arguments, never into the script text
-        swap.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; rm -rf \"$1\" && mv \"$2\" \"$1\" && open \"$1\"",
-                          "sh", old.path, new.path]
+        // paths go in as arguments, never into the script text; the old app is only deleted once the
+        // new one is in place, and comes back if the move fails
+        swap.arguments = ["-c", Self.swapScript(waitingFor: getpid()), "sh", old.path, new.path]
         try swap.run()
         NSApp.terminate(nil)
+    }
+
+    /// $1 = installed app, $2 = new app. Waits for `pid` to quit, swaps them, opens the result.
+    static func swapScript(waitingFor pid: Int32) -> String {
+        """
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+        rm -rf "$1.old"
+        if mv "$1" "$1.old"; then
+          if mv "$2" "$1"; then rm -rf "$1.old"; else mv "$1.old" "$1"; fi
+        fi
+        open "$1"
+        """
     }
 
     private func progressPanel(_ version: String) -> NSPanel {
@@ -222,15 +243,4 @@ final class Updater: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
-}
-
-/// "1.0.10" is newer than "1.0.9"; missing parts count as 0.
-func isNewer(_ a: String, than b: String) -> Bool {
-    let x = a.split(separator: ".").map { Int($0) ?? 0 }
-    let y = b.split(separator: ".").map { Int($0) ?? 0 }
-    for i in 0..<max(x.count, y.count) {
-        let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
-        if p != q { return p > q }
-    }
-    return false
 }
